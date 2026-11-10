@@ -1,0 +1,13 @@
+.DS_Store
+.venv/
+.idea/
+__pycache__/
+.pytest_cache/
+*.pyc
+.datos/
+*.key
+*.sqlite*
+*.zip
+/sistemarural/
+/tests/
+/requirements.txt
