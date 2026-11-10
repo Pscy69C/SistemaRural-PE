@@ -1,7 +1,6 @@
 """Pruebas de comportamiento con almacenamiento temporal y datos inventados."""
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta
 from pathlib import Path
 from cryptography.fernet import Fernet
@@ -27,8 +26,10 @@ class PruebasSistema(unittest.TestCase):
 
     def test_factory_y_encapsulamiento(self):
         self.assertIsInstance(self.p, Paciente)
-        with self.assertRaises(FrozenInstanceError):
-            self.p.nombre = 'Cambio'
+        with self.assertRaises(ValueError):
+            self.p.nombre = ''
+        with self.assertRaises(AttributeError):
+            self.p.id = 'otra-identidad'
         with self.assertRaises(ValueError):
             PersonaFactory.crear('otro', 'id', 'Nombre', '00000003')
         with self.assertRaises(ValueError):

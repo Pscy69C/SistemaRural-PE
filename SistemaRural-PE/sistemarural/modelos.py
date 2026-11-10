@@ -1,5 +1,5 @@
-"""Entidades inmutables: sus invariantes se validan al construirlas."""
-from dataclasses import dataclass, field
+"""Entidades con atributos privados y validaciones mediante propiedades."""
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 
@@ -10,39 +10,95 @@ class Estado(str, Enum):
     CANCELADA = 'cancelada'
 
 
-@dataclass(frozen=True)
 class Persona:
-    id: str
-    nombre: str = field(repr=False)
-    documento: str = field(repr=False)
-    tipo_documento: str = field(default="DNI", kw_only=True)
+    """Atributos privados con getters y setters que validan cada cambio."""
+    __slots__ = ('__id', '__nombre', '__documento', '__tipo_documento')
 
-    def __post_init__(self):
-        if not self.nombre.strip() or len(self.nombre) > 100:
+    def __init__(self, id, nombre, documento, *, tipo_documento="DNI"):
+        self.__id = id
+        self.nombre = nombre
+        self.actualizar_documento(tipo_documento, documento)
+
+    @property
+    def id(self):
+        """Identidad de solo lectura: editar datos no rompe las citas."""
+        return self.__id
+
+    @property
+    def nombre(self):
+        return self.__nombre
+
+    @nombre.setter
+    def nombre(self, valor):
+        valor = valor.strip()
+        if not 1 <= len(valor) <= 100:
             raise ValueError('El nombre debe tener entre 1 y 100 caracteres.')
-        if self.tipo_documento == 'DNI':
-            if len(self.documento) != 8 or not self.documento.isascii() or not self.documento.isdigit():
+        self.__nombre = valor
+
+    @property
+    def documento(self):
+        return self.__documento
+
+    @documento.setter
+    def documento(self, valor):
+        self.actualizar_documento(self.tipo_documento, valor)
+
+    @property
+    def tipo_documento(self):
+        return self.__tipo_documento
+
+    @tipo_documento.setter
+    def tipo_documento(self, valor):
+        self.actualizar_documento(valor, self.documento)
+
+    def actualizar_documento(self, tipo, numero):
+        """Valida ambos valores antes de modificar cualquiera de ellos."""
+        tipo, numero = tipo.strip().upper(), numero.strip().upper()
+        if tipo == 'DNI':
+            if len(numero) != 8 or not numero.isascii() or not numero.isdigit():
                 raise ValueError('El DNI debe contener ocho dígitos.')
-        elif self.tipo_documento == 'CE':
-            if not 9 <= len(self.documento) <= 12 or not self.documento.isascii() or not self.documento.isalnum():
+        elif tipo == 'CE':
+            # Regla del prototipo; no constituye verificación oficial del CE.
+            if not 9 <= len(numero) <= 12 or not numero.isascii() or not numero.isalnum():
                 raise ValueError('Para esta demostración, el CE debe tener de 9 a 12 letras o números.')
         else:
             raise ValueError('Selecciona DNI o CE.')
+        self.__tipo_documento, self.__documento = tipo, numero
+
+    def __repr__(self):
+        return f'{type(self).__name__}(id={self.id!r})'
+
+    def __eq__(self, otra):
+        if type(self) is not type(otra):
+            return NotImplemented
+        return self.id == otra.id
+
+    def __hash__(self):
+        return hash((type(self), self.id))
 
 
-@dataclass(frozen=True)
 class Paciente(Persona):
-    pass
+    __slots__ = ()
 
 
-@dataclass(frozen=True)
 class Profesional(Persona):
-    profesion: str = ''  # Los registros antiguos pueden no tener este dato.
+    __slots__ = ('__profesion',)
 
-    def __post_init__(self):
-        super().__post_init__()
-        if len(self.profesion) > 60:
+    def __init__(self, id, nombre, documento, profesion="", *, tipo_documento="DNI"):
+        super().__init__(id, nombre, documento, tipo_documento=tipo_documento)
+        self.profesion = profesion
+
+    @property
+    def profesion(self):
+        return self.__profesion
+
+    @profesion.setter
+    def profesion(self, valor):
+        valor = valor.strip()
+        # El vacío permite leer registros creados antes de añadir profesiones.
+        if len(valor) > 60:
             raise ValueError('La profesión debe tener como máximo 60 caracteres.')
+        self.__profesion = valor
 
 
 class PersonaFactory:
