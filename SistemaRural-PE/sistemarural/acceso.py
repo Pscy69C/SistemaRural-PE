@@ -13,12 +13,35 @@ class Acceso:
         self.repo = repositorio
         self._sesiones = {}
         self._intentos = {}
-        self.repo._db.execute('''CREATE TABLE IF NOT EXISTS cuentas (
-            id TEXT PRIMARY KEY, correo TEXT UNIQUE NOT NULL,
+        self._preparar_cuentas()
+        self._sal_falsa = secrets.token_bytes(16)
+
+    def _preparar_cuentas(self):
+        """Actualiza cuentas antiguas sin cambiar IDs, claves ni roles."""
+        esquema = """CREATE TABLE IF NOT EXISTS {tabla} (
+            id TEXT PRIMARY KEY, correo BLOB NOT NULL, huella TEXT UNIQUE NOT NULL,
             sal BLOB NOT NULL, resumen BLOB NOT NULL,
             rol TEXT NOT NULL CHECK(rol IN ('administrador', 'profesional')),
-            profesional TEXT REFERENCES personas(id))''')
-        self._sal_falsa = secrets.token_bytes(16)
+            profesional TEXT REFERENCES personas(id))"""
+        self.repo._db.execute(esquema.format(tabla='cuentas'))
+        columnas = {fila['name'] for fila in self.repo._db.execute('PRAGMA table_info(cuentas)')}
+        if 'huella' in columnas:
+            return
+        # Borra también el texto anterior de las páginas liberadas de SQLite.
+        self.repo._db.execute('PRAGMA secure_delete=ON')
+        with self.repo.transaccion():
+            anteriores = self.repo._db.execute('SELECT * FROM cuentas').fetchall()
+            self.repo._db.execute(esquema.format(tabla='cuentas_nuevas'))
+            try:
+                for cuenta in anteriores:
+                    correo = cuenta['correo'].strip().lower()
+                    self.repo._db.execute('INSERT INTO cuentas_nuevas VALUES (?,?,?,?,?,?,?)', (
+                        cuenta['id'], self.repo.cifrar_correo(correo), self.repo.huella_correo(correo),
+                        cuenta['sal'], cuenta['resumen'], cuenta['rol'], cuenta['profesional']))
+            except sqlite3.IntegrityError:
+                raise ValueError('No se pudo actualizar: hay cuentas con correos repetidos.') from None
+            self.repo._db.execute('DROP TABLE cuentas')
+            self.repo._db.execute('ALTER TABLE cuentas_nuevas RENAME TO cuentas')
 
     @staticmethod
     def validar(correo, clave):
@@ -37,8 +60,9 @@ class Acceso:
         correo = self.validar(correo, clave)
         sal = secrets.token_bytes(16)
         try:
-            self.repo._db.execute('INSERT INTO cuentas VALUES (?,?,?,?,?,?)',
-                (str(uuid4()), correo, sal, self.resumen(clave, sal), rol, profesional))
+            self.repo._db.execute('INSERT INTO cuentas VALUES (?,?,?,?,?,?,?)',
+                (str(uuid4()), self.repo.cifrar_correo(correo), self.repo.huella_correo(correo),
+                 sal, self.resumen(clave, sal), rol, profesional))
         except sqlite3.IntegrityError:
             raise ValueError('Ese correo ya tiene una cuenta.') from None
 
@@ -46,7 +70,7 @@ class Acceso:
         cuenta = self.repo._db.execute(
             "SELECT correo FROM cuentas WHERE rol='administrador'"
         ).fetchone()
-        return cuenta['correo'] if cuenta else ''
+        return self.repo.descifrar_correo(cuenta['correo']) if cuenta else ''
 
     def crear_maestra(self, correo, clave):
         with self.repo.transaccion():
@@ -60,7 +84,7 @@ class Acceso:
         intentos, hasta = self._intentos.get(correo, (0, 0))
         if ahora < hasta:
             raise ValueError('Demasiados intentos. Espera un minuto.')
-        cuenta = self.repo._db.execute('SELECT * FROM cuentas WHERE correo=?', (correo,)).fetchone()
+        cuenta = self.repo._db.execute('SELECT * FROM cuentas WHERE huella=?', (self.repo.huella_correo(correo),)).fetchone()
         sal = cuenta['sal'] if cuenta else self._sal_falsa
         resultado = self.resumen(clave[:129], sal)
         if not cuenta or len(clave) > 128 or not hmac.compare_digest(resultado, cuenta['resumen']):
@@ -69,7 +93,10 @@ class Acceso:
             raise ValueError('Correo o contraseña incorrectos.')
         self._intentos.pop(correo, None)
         token = secrets.token_urlsafe(32)
-        self._sesiones[token] = dict(cuenta)
+        self._sesiones[token] = {
+            'id': cuenta['id'], 'correo': self.repo.descifrar_correo(cuenta['correo']),
+            'rol': cuenta['rol'], 'profesional': cuenta['profesional'],
+        }
         return token
 
     def usuario(self, token):

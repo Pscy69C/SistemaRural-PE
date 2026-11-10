@@ -40,6 +40,20 @@ class RepositorioSQLite:
             self._db.execute('ROLLBACK')
             raise
 
+    def cifrar_correo(self, correo):
+        return self._cifrado.encrypt(correo.encode())
+
+    def descifrar_correo(self, dato):
+        try:
+            return self._cifrado.decrypt(dato).decode()
+        except InvalidToken:
+            raise ValueError('No se pueden leer las cuentas: clave incorrecta o datos alterados.') from None
+
+    def huella_correo(self, correo):
+        # Separación de dominios: el índice de correo no reutiliza el de documentos.
+        clave = hmac.new(self._indice, b'indice-correo-v1', hashlib.sha256).digest()
+        return hmac.new(clave, correo.strip().lower().encode(), hashlib.sha256).hexdigest()
+
     def guardar_persona(self, tipo, persona):
         huella = self.huella(persona)
         datos = self.cifrar_persona(tipo, persona)
