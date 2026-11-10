@@ -7,3 +7,7 @@
 5. Para comprobar el código: `python -m unittest discover -s tests -v`.
 
 Python debe incluir Tkinter. Utiliza solo datos ficticios. Consulta README.md para los límites y las instrucciones completas.
+
+En otro equipo, primero crea la cuenta maestra con `python -m sistemarural --crear-admin`. La instalación local actual ya conserva su cuenta. Para las pruebas con pytest instala `requirements-dev.txt`.
+
+Consulta [el recorrido de demostración](docs/DEMOSTRACION.md).
