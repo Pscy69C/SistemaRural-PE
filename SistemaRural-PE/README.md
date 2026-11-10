@@ -35,7 +35,7 @@ No se permiten citas que se crucen para el mismo paciente o profesional. Los hor
 
 El recorrido es: **botón → servicio → repositorio → datos guardados**.
 
-- **Objetos:** las clases representan personas y citas. Paciente y Profesional heredan de Persona. Las entidades son inmutables; no se implementan setters explícitos.
+- **Objetos:** las clases representan personas y citas. Paciente y Profesional heredan de Persona. Persona y Profesional utilizan atributos privados y getters/setters mediante propiedades validadas. El ID es de solo lectura; Cita sigue siendo inmutable.
 - **Funciones:** `map` obtiene los estados y `filter` selecciona los que se cuentan en el reporte.
 - **Eventos:** pulsar un botón ejecuta una función de la interfaz. `partial` prepara una función con sus argumentos, sin ejecutarla todavía.
 - **Factory:** crea el tipo correcto de persona. **Repository:** separa el almacenamiento de las reglas del programa.
@@ -58,7 +58,7 @@ Las pruebas comprueban registros, duplicados, cifrado, cruces de citas, cancelac
 
 ## Entrega del curso
 
-El informe, UML, diapositivas, publicación en GitHub y declaración de IA se preparan aparte. Los diez commits exigidos deben reflejar cambios reales del proyecto.
+El UML y las evidencias técnicas están en docs/ y evidencias/. El informe final, las diapositivas y la declaración oficial de IA se preparan a partir de estas evidencias. El historial empieza con la versión existente y continúa con mejoras reales, sin recrear fechas ni etapas pasadas.
 
 Codex implementó el programa y consultó a Claude Opus 5.5 para revisar el diseño y su simplificación. Referencia de cifrado: https://cryptography.io/en/latest/fernet/
 
@@ -66,7 +66,7 @@ Codex implementó el programa y consultó a Claude Opus 5.5 para revisar el dise
 
 La cuenta maestra crea profesionales. Las cuentas profesionales pueden registrar pacientes y gestionar la agenda y los reportes del establecimiento. Cerrar sesión revoca el acceso de esa sesión. Tras cinco intentos fallidos, ese correo queda bloqueado durante un minuto en el proceso actual.
 
-Las contraseñas se guardan con PBKDF2-SHA256 y sal aleatoria, nunca en texto plano. Las cuentas están en la base local excluida de Git y del ZIP. El correo de acceso se almacena en texto plano. No hay recuperación de contraseñas ni vencimiento automático de sesión. El control de acceso de esta aplicación local no protege frente a alguien con control del equipo y de sus archivos.
+Las contraseñas se guardan con PBKDF2-SHA256 y sal aleatoria, nunca en texto plano. Las cuentas están en la base local excluida de Git y del ZIP. El correo de acceso se almacena cifrado y se busca mediante una huella HMAC. No hay recuperación de contraseñas ni vencimiento automático de sesión. El control de acceso de esta aplicación local no protege frente a alguien con control del equipo y de sus archivos.
 
 En una instalación nueva sin cuentas, ejecuta `python -m sistemarural --crear-admin` desde la terminal e introduce las credenciales de la cuenta maestra. No sobrescribe una cuenta maestra existente.
 
@@ -75,3 +75,11 @@ En una instalación nueva sin cuentas, ejecuta `python -m sistemarural --crear-a
 En **Pacientes**, selecciona un registro y pulsa **Editar seleccionado** o **Eliminar seleccionado**. En **Profesionales → Profesionales registrados**, la cuenta maestra dispone de los mismos botones. Se puede cambiar nombre, tipo y número de documento, y profesión. Las cuentas conservan su correo y contraseña al editar los datos personales.
 
 Eliminar solicita confirmación. Si hay citas vinculadas, el sistema impide borrar para conservar el historial, incluso si están canceladas. Eliminar un profesional sin citas también elimina su cuenta y revoca su acceso. Los documentos anteriores se interpretan como DNI.
+
+## Material para la sustentación
+
+- [Diagrama UML](docs/UML.md).
+- [Requerimientos, paradigmas, SOLID y calidad](docs/CALIDAD.md).
+- [Resultados de pruebas](evidencias/pruebas.txt).
+
+Para ejecutar las pruebas con pytest: `python -m pip install -r requirements-dev.txt` y `python -m pytest -q`.
