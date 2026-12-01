@@ -1,148 +1,211 @@
-"""Repository: persistencia y cifrado separados de las reglas de negocio."""
-import hashlib
-import hmac
+import copy
 import json
-import sqlite3
+import stat
+import tempfile
+import os
 from contextlib import contextmanager
 from pathlib import Path
-from cryptography.fernet import Fernet, InvalidToken
 from .modelos import PersonaFactory
 
 
-class RepositorioSQLite:
-    def __init__(self, ruta, clave):
-        self._cifrado = Fernet(clave)
-        self._indice = hashlib.sha256(b'indice-documento' + clave).digest()
-        self._db = sqlite3.connect(str(ruta), isolation_level=None)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute('PRAGMA foreign_keys=ON')
-        self._db.executescript('''
-        CREATE TABLE IF NOT EXISTS personas (
-          id TEXT PRIMARY KEY, tipo TEXT NOT NULL,
-          huella TEXT NOT NULL UNIQUE, datos BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS citas (
-          id TEXT PRIMARY KEY,
-          paciente TEXT NOT NULL REFERENCES personas(id),
-          profesional TEXT NOT NULL REFERENCES personas(id),
-          inicio TEXT NOT NULL, fin TEXT NOT NULL,
-          estado TEXT NOT NULL CHECK(estado IN ('pendiente','atendida','cancelada')),
-          CHECK(inicio < fin));
-        ''')
-        self.migrar_documentos()
+class RepositorioJSON:
+    """Repository: guarda pacientes, profesionales, citas y cuentas en un JSON legible."""
+
+    def __init__(self, ruta):
+        self._ruta = Path(ruta)
+        self._nivel = 0  # profundidad de transacciones abiertas
+        self._bloqueo = (self._ruta.parent / '.bloqueo').open('a+b')
+        try:
+            self._bloquear()
+            if self._ruta.exists():
+                try:
+                    self._datos = json.loads(self._ruta.read_text(encoding='utf-8'))
+                    if not isinstance(self._datos, dict) or any(
+                        not isinstance(self._datos.get(nombre, []), list)
+                        for nombre in ('personas', 'citas', 'cuentas')
+                    ):
+                        raise ValueError()
+                except ValueError:
+                    raise ValueError(
+                        'datos.json no se puede leer. Cierra el programa y revisa datos.anterior.json.'
+                    ) from None
+                if os.name != 'nt':
+                    self._ruta.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            else:
+                if self._ruta.with_name('datos.anterior.json').exists():
+                    raise ValueError('Falta datos.json. Revisa la copia datos.anterior.json antes de iniciar.')
+                self._datos = {}
+            for coleccion in ('personas', 'citas', 'cuentas'):
+                self._datos.setdefault(coleccion, [])
+        except BaseException:
+            self.cerrar()
+            raise
+
+    def _bloquear(self):
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                self._bloqueo.seek(0)
+                msvcrt.locking(self._bloqueo.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._bloqueo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError('Los datos ya están abiertos. Cierra la otra ventana de SistemaRural-PE.') from None
+
+    @staticmethod
+    def _escribir_atomico(ruta, contenido):
+        archivo = tempfile.NamedTemporaryFile(dir=ruta.parent, delete=False)
+        temporal = Path(archivo.name)
+        try:
+            with archivo:
+                archivo.write(contenido)
+                archivo.flush()
+                os.fsync(archivo.fileno())
+            os.replace(temporal, ruta)
+        finally:
+            temporal.unlink(missing_ok=True)
+
+    def _guardar(self):
+        contenido = json.dumps(self._datos, ensure_ascii=False, indent=2).encode('utf-8')
+        if self._ruta.exists():
+            anterior = self._ruta.read_bytes()
+            if anterior == contenido:
+                return
+            self._escribir_atomico(self._ruta.with_name('datos.anterior.json'), anterior)
+        self._escribir_atomico(self._ruta, contenido)
 
     @contextmanager
     def transaccion(self):
-        self._db.execute('BEGIN IMMEDIATE')
+        """Si algo falla dentro del bloque, se deshacen todos sus cambios."""
+        copia = copy.deepcopy(self._datos)
+        self._nivel += 1
         try:
             yield
-            self._db.execute('COMMIT')
-        except Exception:
-            self._db.execute('ROLLBACK')
+            if self._nivel == 1:
+                self._guardar()
+        except BaseException:
+            self._datos = copia
             raise
+        finally:
+            self._nivel -= 1
 
-    def cifrar_correo(self, correo):
-        return self._cifrado.encrypt(correo.encode())
+    # ---------- Personas ----------
+    def _registro(self, identificador, tipo):
+        for registro in self._datos['personas']:
+            if registro['id'] == identificador and registro['tipo'] == tipo:
+                return registro
+        return None
 
-    def descifrar_correo(self, dato):
-        try:
-            return self._cifrado.decrypt(dato).decode()
-        except InvalidToken:
-            raise ValueError('No se pueden leer las cuentas: clave incorrecta o datos alterados.') from None
+    def _documento_repetido(self, persona):
+        # Un mismo documento no puede registrarse dos veces, ni en dos roles.
+        return any(
+            r['tipo_documento'] == persona.tipo_documento and r['documento'] == persona.documento
+            and r['id'] != persona.id
+            for r in self._datos['personas']
+        )
 
-    def huella_correo(self, correo):
-        # Separación de dominios: el índice de correo no reutiliza el de documentos.
-        clave = hmac.new(self._indice, b'indice-correo-v1', hashlib.sha256).digest()
-        return hmac.new(clave, correo.strip().lower().encode(), hashlib.sha256).hexdigest()
+    @staticmethod
+    def _a_diccionario(tipo, persona):
+        registro = {'id': persona.id, 'tipo': tipo, 'nombre': persona.nombre,
+                    'tipo_documento': persona.tipo_documento, 'documento': persona.documento}
+        if tipo == 'profesional':
+            registro['profesion'] = persona.profesion
+        return registro
 
     def guardar_persona(self, tipo, persona):
-        huella = self.huella(persona)
-        datos = self.cifrar_persona(tipo, persona)
-        try:
-            self._db.execute('INSERT INTO personas VALUES (?,?,?,?)', (persona.id, tipo, huella, datos))
-        except sqlite3.IntegrityError:
-            raise ValueError('Ya existe una persona con ese tipo y número de documento.') from None
-
-    def cifrar_persona(self, tipo, persona):
-        contenido = {'nombre': persona.nombre, 'documento': persona.documento, 'tipo_documento': persona.tipo_documento}
-        if tipo == 'profesional':
-            contenido['profesion'] = persona.profesion
-        return self._cifrado.encrypt(json.dumps(contenido).encode())
-
-    def huella(self, persona):
-        documento = f'{persona.tipo_documento}:{persona.documento}'
-        return hmac.new(self._indice, documento.encode(), hashlib.sha256).hexdigest()
-
-    def migrar_documentos(self):
-        """Los registros anteriores se interpretan como DNI, conservando sus IDs."""
-        if self._db.execute('PRAGMA user_version').fetchone()[0] >= 1:
-            return
-        personas = self.personas('paciente') + self.personas('profesional')
-        from uuid import uuid4
+        if self._documento_repetido(persona):
+            raise ValueError('Ya existe una persona con ese tipo y número de documento.')
         with self.transaccion():
-            for persona in personas:
-                self._db.execute('UPDATE personas SET huella=? WHERE id=?', (str(uuid4()), persona.id))
-            for persona in personas:
-                self._db.execute('UPDATE personas SET huella=? WHERE id=?', (self.huella(persona), persona.id))
-            self._db.execute('PRAGMA user_version=1')
+            self._datos['personas'].append(self._a_diccionario(tipo, persona))
 
     def editar_persona(self, tipo, persona):
-        try:
-            cambio = self._db.execute('UPDATE personas SET huella=?, datos=? WHERE id=? AND tipo=?',
-                (self.huella(persona), self.cifrar_persona(tipo, persona), persona.id, tipo))
-        except sqlite3.IntegrityError:
-            raise ValueError('Ya existe una persona con ese tipo y número de documento.') from None
-        if cambio.rowcount == 0:
+        registro = self._registro(persona.id, tipo)
+        if registro is None:
             raise ValueError('El registro ya no existe.')
+        if self._documento_repetido(persona):
+            raise ValueError('Ya existe una persona con ese tipo y número de documento.')
+        with self.transaccion():
+            registro.update(self._a_diccionario(tipo, persona))
 
     def eliminar_persona(self, tipo, identificador):
+        if self._registro(identificador, tipo) is None:
+            raise ValueError('El registro ya no existe.')
+        if any(identificador in (c['paciente'], c['profesional']) for c in self._datos['citas']):
+            alternativa = 'Usa Desactivar para conservar el historial.' if tipo == 'profesional' else 'Puedes editar sus datos.'
+            raise ValueError(f'Tiene citas vinculadas. {alternativa}')
+        # Eliminar un profesional también elimina su cuenta.
         with self.transaccion():
-            persona = self._db.execute('SELECT 1 FROM personas WHERE id=? AND tipo=?', (identificador, tipo)).fetchone()
-            if not persona:
-                raise ValueError('El registro ya no existe.')
-            if self._db.execute('SELECT 1 FROM citas WHERE paciente=? OR profesional=?', (identificador, identificador)).fetchone():
-                raise ValueError('No se puede eliminar: tiene citas vinculadas. Puedes editar sus datos y conservar el historial.')
-            if self._db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cuentas'").fetchone():
-                self._db.execute('DELETE FROM cuentas WHERE profesional=?', (identificador,))
-            self._db.execute('DELETE FROM personas WHERE id=? AND tipo=?', (identificador, tipo))
+            self._datos['cuentas'] = [c for c in self._datos['cuentas'] if c['profesional'] != identificador]
+            self._datos['personas'] = [r for r in self._datos['personas'] if r['id'] != identificador]
+
+    def profesional_activo(self, identificador):
+        registro = self._registro(identificador, 'profesional')
+        return registro is not None and registro.get('activo', True)
+
+    def cambiar_actividad_profesional(self, identificador, activo):
+        registro = self._registro(identificador, 'profesional')
+        if registro is None:
+            raise ValueError('El profesional ya no existe.')
+        with self.transaccion():
+            registro['activo'] = activo
 
     def personas(self, tipo):
-        resultado = []
-        for fila in self._db.execute('SELECT * FROM personas WHERE tipo=? ORDER BY rowid', (tipo,)):
-            try:
-                datos = json.loads(self._cifrado.decrypt(fila['datos']))
-            except InvalidToken:
-                raise ValueError('No se pueden leer los datos: clave incorrecta o archivo alterado.') from None
-            resultado.append(PersonaFactory.crear(tipo, fila['id'], **datos))
-        return resultado
+        return [
+            PersonaFactory.crear(tipo, r['id'], r['nombre'], r['documento'],
+                                 r.get('profesion', ''), r['tipo_documento'])
+            for r in self._datos['personas'] if r['tipo'] == tipo
+        ]
 
+    # ---------- Citas ----------
     def filas_citas(self):
-        return [dict(f) for f in self._db.execute('SELECT * FROM citas ORDER BY inicio')]
+        return sorted((dict(c) for c in self._datos['citas']), key=lambda c: c['inicio'])
 
     def insertar_cita(self, cita):
-        self._db.execute('INSERT INTO citas VALUES (?,?,?,?,?,?)', (
-            cita.id, cita.paciente_id, cita.profesional_id,
-            cita.inicio.isoformat(), cita.fin.isoformat(), cita.estado.value))
+        with self.transaccion():
+            self._datos['citas'].append({
+                'id': cita.id, 'paciente': cita.paciente_id, 'profesional': cita.profesional_id,
+                'inicio': cita.inicio.isoformat(), 'fin': cita.fin.isoformat(), 'estado': cita.estado.value,
+            })
+
+    def actualizar_cita(self, identificador, **cambios):
+        with self.transaccion():
+            for cita in self._datos['citas']:
+                if cita['id'] == identificador:
+                    cita.update(cambios)
+                    return
+            raise ValueError('La cita no existe.')
 
     def cambiar_estado(self, identificador, estado):
-        self._db.execute('UPDATE citas SET estado=? WHERE id=?', (estado.value, identificador))
+        self.actualizar_cita(identificador, estado=estado.value)
+
+    # ---------- Cuentas ----------
+    def buscar_cuenta(self, **filtro):
+        for cuenta in self._datos['cuentas']:
+            if all(cuenta.get(campo) == valor for campo, valor in filtro.items()):
+                return cuenta
+        return None
+
+    def correos_por_rol(self, rol):
+        return sorted(cuenta['correo'] for cuenta in self._datos['cuentas'] if cuenta['rol'] == rol)
+
+    def agregar_cuenta(self, cuenta):
+        if self.buscar_cuenta(correo=cuenta['correo']):
+            raise ValueError('Ese correo ya tiene una cuenta.')
+        with self.transaccion():
+            self._datos['cuentas'].append(cuenta)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.cerrar()
 
     def cerrar(self):
-        self._db.close()
+        self._bloqueo.close()
 
 
 def abrir_repositorio(carpeta):
-    """No sustituye una clave perdida: evita inutilizar una base existente."""
     carpeta = Path(carpeta)
-    carpeta.mkdir(parents=True, exist_ok=True, mode=0o700)
-    clave = carpeta / 'local.key'
-    base = carpeta / 'sistema.sqlite'
-    if not clave.exists():
-        if base.exists():
-            raise ValueError('Falta local.key. Restaura la clave original desde tu respaldo.')
-        import os
-        descriptor = os.open(clave, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, 'wb') as archivo:
-            archivo.write(Fernet.generate_key())
-    repositorio = RepositorioSQLite(base, clave.read_bytes())
-    base.chmod(0o600)
-    return repositorio
+    carpeta.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return RepositorioJSON(carpeta / 'datos.json')

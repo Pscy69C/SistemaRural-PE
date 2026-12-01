@@ -1,4 +1,4 @@
-"""Entidades con atributos privados y validaciones mediante propiedades."""
+from .especialidades import separar_especialidades
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -94,11 +94,7 @@ class Profesional(Persona):
 
     @profesion.setter
     def profesion(self, valor):
-        valor = valor.strip()
-        # El vacío permite leer registros creados antes de añadir profesiones.
-        if len(valor) > 60:
-            raise ValueError('La profesión debe tener como máximo 60 caracteres.')
-        self.__profesion = valor
+        self.__profesion = '; '.join(separar_especialidades(valor))
 
 
 class PersonaFactory:

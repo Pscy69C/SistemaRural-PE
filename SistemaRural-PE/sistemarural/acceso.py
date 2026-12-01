@@ -1,11 +1,11 @@
-"""Inicio de sesión y permisos. Las contraseñas se guardan como hashes con sal."""
 import hashlib
 import hmac
 import re
 import secrets
-import sqlite3
 import time
 from uuid import uuid4
+from .modelos import Estado
+from .servicios import resumir_citas
 
 
 class Acceso:
@@ -13,35 +13,7 @@ class Acceso:
         self.repo = repositorio
         self._sesiones = {}
         self._intentos = {}
-        self._preparar_cuentas()
         self._sal_falsa = secrets.token_bytes(16)
-
-    def _preparar_cuentas(self):
-        """Actualiza cuentas antiguas sin cambiar IDs, claves ni roles."""
-        esquema = """CREATE TABLE IF NOT EXISTS {tabla} (
-            id TEXT PRIMARY KEY, correo BLOB NOT NULL, huella TEXT UNIQUE NOT NULL,
-            sal BLOB NOT NULL, resumen BLOB NOT NULL,
-            rol TEXT NOT NULL CHECK(rol IN ('administrador', 'profesional')),
-            profesional TEXT REFERENCES personas(id))"""
-        self.repo._db.execute(esquema.format(tabla='cuentas'))
-        columnas = {fila['name'] for fila in self.repo._db.execute('PRAGMA table_info(cuentas)')}
-        if 'huella' in columnas:
-            return
-        # Borra también el texto anterior de las páginas liberadas de SQLite.
-        self.repo._db.execute('PRAGMA secure_delete=ON')
-        with self.repo.transaccion():
-            anteriores = self.repo._db.execute('SELECT * FROM cuentas').fetchall()
-            self.repo._db.execute(esquema.format(tabla='cuentas_nuevas'))
-            try:
-                for cuenta in anteriores:
-                    correo = cuenta['correo'].strip().lower()
-                    self.repo._db.execute('INSERT INTO cuentas_nuevas VALUES (?,?,?,?,?,?,?)', (
-                        cuenta['id'], self.repo.cifrar_correo(correo), self.repo.huella_correo(correo),
-                        cuenta['sal'], cuenta['resumen'], cuenta['rol'], cuenta['profesional']))
-            except sqlite3.IntegrityError:
-                raise ValueError('No se pudo actualizar: hay cuentas con correos repetidos.') from None
-            self.repo._db.execute('DROP TABLE cuentas')
-            self.repo._db.execute('ALTER TABLE cuentas_nuevas RENAME TO cuentas')
 
     @staticmethod
     def validar(correo, clave):
@@ -57,116 +29,204 @@ class Acceso:
         return hashlib.pbkdf2_hmac('sha256', clave.encode(), sal, 600000)
 
     def _guardar_cuenta(self, correo, clave, rol, profesional=None):
+        if rol not in ('administrador', 'secretaria', 'profesional'):
+            raise ValueError('Rol de cuenta desconocido.')
         correo = self.validar(correo, clave)
         sal = secrets.token_bytes(16)
-        try:
-            self.repo._db.execute('INSERT INTO cuentas VALUES (?,?,?,?,?,?,?)',
-                (str(uuid4()), self.repo.cifrar_correo(correo), self.repo.huella_correo(correo),
-                 sal, self.resumen(clave, sal), rol, profesional))
-        except sqlite3.IntegrityError:
-            raise ValueError('Ese correo ya tiene una cuenta.') from None
+        # Solo la contraseña se protege: se guarda su resumen PBKDF2 y la sal, nunca el texto.
+        self.repo.agregar_cuenta({
+            'id': str(uuid4()), 'correo': correo, 'rol': rol, 'profesional': profesional,
+            'sal': sal.hex(), 'resumen': self.resumen(clave, sal).hex(),
+        })
 
     def correo_maestro(self):
-        cuenta = self.repo._db.execute(
-            "SELECT correo FROM cuentas WHERE rol='administrador'"
-        ).fetchone()
-        return self.repo.descifrar_correo(cuenta['correo']) if cuenta else ''
+        cuenta = self.repo.buscar_cuenta(rol='administrador')
+        return cuenta['correo'] if cuenta else ''
 
     def crear_maestra(self, correo, clave):
         with self.repo.transaccion():
-            if self.repo._db.execute("SELECT 1 FROM cuentas WHERE rol='administrador'").fetchone():
+            if self.repo.buscar_cuenta(rol='administrador'):
                 raise ValueError('La cuenta maestra ya está configurada.')
             self._guardar_cuenta(correo, clave, 'administrador')
+
+    def restablecer_clave(self, token, correo, clave):
+        self.exigir_maestra(token)
+        cuenta = self.repo.buscar_cuenta(correo=correo.strip().lower())
+        if not cuenta or cuenta['rol'] not in ('secretaria', 'profesional'):
+            raise ValueError('Introduce el correo registrado de una secretaria o un profesional.')
+        self._cambiar_clave(cuenta, clave)
+
+    def recuperar_maestra_local(self, clave):
+        cuenta = self.repo.buscar_cuenta(rol='administrador')
+        if not cuenta:
+            raise ValueError('Configura primero la cuenta maestra.')
+        self._cambiar_clave(cuenta, clave)
+
+    def _cambiar_clave(self, cuenta, clave):
+        correo = self.validar(cuenta['correo'], clave)
+        sal = secrets.token_bytes(16)
+        resumen = self.resumen(clave, sal).hex()
+        with self.repo.transaccion():
+            cuenta.update(sal=sal.hex(), resumen=resumen)
+        self._intentos.pop(correo, None)
+        for token, sesion in list(self._sesiones.items()):
+            if sesion['id'] == cuenta['id']:
+                self.cerrar(token)
 
     def iniciar(self, correo, clave):
         correo = correo.strip().lower()
         ahora = time.monotonic()
         intentos, hasta = self._intentos.get(correo, (0, 0))
         if ahora < hasta:
-            raise ValueError('Demasiados intentos. Espera un minuto.')
-        cuenta = self.repo._db.execute('SELECT * FROM cuentas WHERE huella=?', (self.repo.huella_correo(correo),)).fetchone()
-        sal = cuenta['sal'] if cuenta else self._sal_falsa
+            raise ValueError('Acceso bloqueado. Intenta de nuevo en un minuto.')
+        if hasta:
+            intentos = 0
+        cuenta = self.repo.buscar_cuenta(correo=correo)
+        sal = bytes.fromhex(cuenta['sal']) if cuenta else self._sal_falsa
         resultado = self.resumen(clave[:129], sal)
-        if not cuenta or len(clave) > 128 or not hmac.compare_digest(resultado, cuenta['resumen']):
+        if not cuenta or len(clave) > 128 or not hmac.compare_digest(resultado, bytes.fromhex(cuenta['resumen'])):
             intentos += 1
             self._intentos[correo] = (intentos, ahora + 60 if intentos >= 5 else 0)
+            if intentos >= 5:
+                raise ValueError('Acceso bloqueado durante un minuto.')
             raise ValueError('Correo o contraseña incorrectos.')
         self._intentos.pop(correo, None)
+        self._validar_profesional_activo(cuenta)
         token = secrets.token_urlsafe(32)
         self._sesiones[token] = {
-            'id': cuenta['id'], 'correo': self.repo.descifrar_correo(cuenta['correo']),
+            'id': cuenta['id'], 'correo': cuenta['correo'],
             'rol': cuenta['rol'], 'profesional': cuenta['profesional'],
         }
         return token
+
+    def _validar_profesional_activo(self, cuenta):
+        if cuenta['rol'] == 'profesional' and not self.repo.profesional_activo(cuenta['profesional']):
+            raise ValueError('La cuenta del profesional está desactivada.')
 
     def usuario(self, token):
         if token not in self._sesiones:
             raise ValueError('Inicia sesión para continuar.')
         cuenta = self._sesiones[token]
-        if not self.repo._db.execute('SELECT 1 FROM cuentas WHERE id=?', (cuenta['id'],)).fetchone():
+        actual = self.repo.buscar_cuenta(id=cuenta['id'])
+        if not actual:
             self.cerrar(token)
             raise ValueError('La cuenta fue eliminada. Inicia sesión con otra cuenta.')
-        return {k: cuenta[k] for k in ('correo', 'rol', 'profesional')}
+        self._validar_profesional_activo(actual)
+        return {k: actual[k] for k in ('correo', 'rol', 'profesional')}
 
     def exigir_maestra(self, token):
         if self.usuario(token)['rol'] != 'administrador':
-            raise ValueError('Solo la cuenta maestra puede registrar profesionales.')
+            raise ValueError('Solo la cuenta maestra puede administrar las cuentas y los profesionales.')
 
     def cerrar(self, token):
         self._sesiones.pop(token, None)
 
+    def cerrar_sesiones_profesional(self, identificador):
+        for token, sesion in list(self._sesiones.items()):
+            if sesion['profesional'] == identificador:
+                self.cerrar(token)
+
     def registrar_profesional(self, token, sistema, nombre, documento, correo, clave, profesion="", tipo_documento="DNI"):
         self.exigir_maestra(token)
-        if not profesion.strip():
-            raise ValueError('Introduce la profesión del profesional.')
+        if not profesion.strip(' ,;\t\r\n'):
+            raise ValueError('Introduce al menos una profesión.')
         self.validar(correo, clave)
         with self.repo.transaccion():
             persona = sistema.registrar('profesional', nombre, documento, profesion, tipo_documento)
             self._guardar_cuenta(correo, clave, 'profesional', persona.id)
         return persona
 
+    def secretarias(self, token):
+        self.exigir_maestra(token)
+        return self.repo.correos_por_rol('secretaria')
+
+    def registrar_secretaria(self, token, correo, clave):
+        self.exigir_maestra(token)
+        self._guardar_cuenta(correo, clave, 'secretaria')
+
 
 class SistemaConSesion:
-    """Comprueba la sesión en cada operación utilizada por la ventana."""
+    """Permisos: administración, recepción y atención clínica por separado."""
     def __init__(self, sistema, acceso, token):
         self._sistema, self._acceso, self._token = sistema, acceso, token
 
+    def usuario(self):
+        usuario = self._acceso.usuario(self._token)
+        if usuario['rol'] not in ('administrador', 'secretaria', 'profesional'):
+            raise ValueError('La cuenta no tiene un rol válido.')
+        if usuario['rol'] == 'profesional' and not usuario['profesional']:
+            raise ValueError('La cuenta no tiene un profesional asignado.')
+        return usuario
+
+    def exigir_gestion(self):
+        if self.usuario()['rol'] not in ('administrador', 'secretaria'):
+            raise ValueError('El doctor solo puede consultar sus citas y registrar la atención.')
+
     def registrar(self, tipo, nombre, documento, tipo_documento="DNI"):
-        self._acceso.usuario(self._token)
+        self.exigir_gestion()
         if tipo != 'paciente':
             raise ValueError('Los profesionales se registran desde su sección exclusiva.')
         return self._sistema.registrar(tipo, nombre, documento, tipo_documento=tipo_documento)
 
     def editar(self, tipo, identificador, nombre, documento, profesion="", tipo_documento="DNI"):
-        self._acceso.usuario(self._token)
+        self.exigir_gestion()
         if tipo == 'profesional':
             self._acceso.exigir_maestra(self._token)
-            if not profesion.strip():
-                raise ValueError('Introduce la profesión.')
+            if not profesion.strip(' ,;\t\r\n'):
+                raise ValueError('Introduce al menos una profesión.')
         return self._sistema.editar(tipo, identificador, nombre, documento, profesion, tipo_documento)
 
     def eliminar(self, tipo, identificador):
-        self._acceso.usuario(self._token)
+        self.exigir_gestion()
         if tipo == 'profesional':
             self._acceso.exigir_maestra(self._token)
         self._sistema.eliminar(tipo, identificador)
 
+    def profesional_activo(self, identificador):
+        self.exigir_gestion()
+        return self._sistema.profesional_activo(identificador)
+
+    def cambiar_actividad_profesional(self, identificador, activo):
+        self._acceso.exigir_maestra(self._token)
+        self._sistema.cambiar_actividad_profesional(identificador, activo)
+        if not activo:
+            self._acceso.cerrar_sesiones_profesional(identificador)
+
     def personas(self, tipo):
-        self._acceso.usuario(self._token)
-        return self._sistema.personas(tipo)
+        usuario = self.usuario()
+        personas = self._sistema.personas(tipo)
+        if usuario['rol'] != 'profesional':
+            return personas
+        if tipo == 'profesional':
+            return [p for p in personas if p.id == usuario['profesional']]
+        pacientes_propios = {c['paciente'] for c in self.citas()}
+        return [p for p in personas if p.id in pacientes_propios]
 
     def citas(self):
-        self._acceso.usuario(self._token)
-        return self._sistema.citas()
+        usuario = self.usuario()
+        citas = self._sistema.citas()
+        if usuario['rol'] == 'profesional':
+            return [c for c in citas if c['profesional'] == usuario['profesional']]
+        return citas
 
     def agendar(self, *argumentos):
-        self._acceso.usuario(self._token)
+        self.exigir_gestion()
         return self._sistema.agendar(*argumentos)
 
-    def cambiar_estado(self, *argumentos):
-        self._acceso.usuario(self._token)
-        return self._sistema.cambiar_estado(*argumentos)
+    def reprogramar(self, identificador, fecha, minutos):
+        self.exigir_gestion()
+        return self._sistema.reprogramar(identificador, fecha, minutos)
+
+    def cambiar_estado(self, identificador, nuevo):
+        usuario = self.usuario()
+        if usuario['rol'] == 'profesional':
+            if nuevo != Estado.ATENDIDA.value:
+                raise ValueError('El doctor solo puede marcar sus citas como atendidas.')
+            if not any(c['id'] == identificador for c in self.citas()):
+                raise ValueError('La cita no pertenece a este doctor.')
+        elif usuario['rol'] == 'secretaria' and nuevo != Estado.CANCELADA.value:
+            raise ValueError('La atención solo puede registrarla el doctor. Puedes cancelar la cita.')
+        return self._sistema.cambiar_estado(identificador, nuevo)
 
     def reporte(self):
-        self._acceso.usuario(self._token)
-        return self._sistema.reporte()
+        return resumir_citas(self.citas())

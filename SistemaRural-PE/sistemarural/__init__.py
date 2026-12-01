@@ -1,1 +1,1 @@
-"""SistemaRural-PE: prototipo académico con datos ficticios."""
+"""Sistema académico de gestión de citas."""
